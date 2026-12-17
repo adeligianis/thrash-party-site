@@ -415,6 +415,10 @@
         </div>
 
       </div>
+
+      <button id="gig-toggle" type="button" class="hidden mt-8 px-6 py-2 border-2 border-neonBlue text-neonBlue font-black italic uppercase hover:bg-neonBlue hover:text-black transition">
+        Show More
+      </button>
     </div>
   </section>
 
@@ -457,6 +461,26 @@
     const container = document.getElementById('gig-container');
     if (!container.querySelector('.gig-entry')) {
       container.innerHTML = '<p class="text-zinc-500 italic text-center w-full">No upcoming dates... Book us now!</p>';
+    }
+
+    // Show only the next few gigs; the rest open with the Show More button.
+    const GIGS_SHOWN = 4;
+    const extraGigs = Array.from(container.querySelectorAll('.gig-entry')).slice(GIGS_SHOWN);
+    const gigToggle = document.getElementById('gig-toggle');
+    if (extraGigs.length) {
+      let expanded = false;
+      const setExpanded = (open) => {
+        expanded = open;
+        extraGigs.forEach(gig => gig.classList.toggle('hidden', !open));
+        gigToggle.textContent = open ? 'Show Less' : 'Show More';
+        gigToggle.setAttribute('aria-expanded', open);
+      };
+      gigToggle.classList.remove('hidden');
+      gigToggle.addEventListener('click', () => {
+        setExpanded(!expanded);
+        if (!expanded) document.getElementById('gigs').scrollIntoView({ behavior: 'smooth' });
+      });
+      setExpanded(false);
     }
 
     // Generate MusicEvent JSON-LD from hardcoded gig entries.
