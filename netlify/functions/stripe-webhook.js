@@ -19,9 +19,11 @@ const ALREADY_EXISTS = 6;
 // the client_reference_id sent to Stripe.
 const slug = (s) => s.toLowerCase().replace(/&/g, 'and').replace(/['’.!?,()]/g, '')
   .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-const SONG_BY_REF = new Map(
-  SONGS.map(([title, artist]) => [`${slug(title)}_${slug(artist)}`.slice(0, 200), `${title}, ${artist}`])
-);
+const refOf = (title, artist) => `${slug(title)}_${slug(artist)}`.slice(0, 200);
+const SONG_BY_REF = new Map(SONGS.map(([title, artist]) => [refOf(title, artist), `${title}, ${artist}`]));
+// Songs marked "sarah" in songs.json need Sarah on stage. Requests for them
+// are flagged so the stage page can warn at a Bob-only show.
+const SARAH_REFS = new Set(SONGS.filter((s) => s[2] === 'sarah').map(([title, artist]) => refOf(title, artist)));
 
 const firestore = () => getFirestore(firebaseApp());
 
@@ -74,6 +76,7 @@ async function recordCheckout(session, paidAt) {
     firstName: firstName(session),
     songTapped,
     song: songTyped || (songTapped && SONG_BY_REF.get(songTapped)) || null,
+    sarah: !songTyped && !!songTapped && SARAH_REFS.has(songTapped),
     kind: kindOf(session),
     status: 'new',
     refunded: false,

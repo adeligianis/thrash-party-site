@@ -49,6 +49,11 @@ button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid
 .state{margin:6px 0 10px}
 .state .live{color:var(--magenta)}
 .controls{display:grid;grid-template-columns:1fr auto;gap:8px}
+/* Two Start buttons, one per lineup, across the full width */
+.start{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.start .big-btn{font-size:28px;line-height:1;padding:12px 8px}
+.lineup{grid-column:1/-1}
+.start .big-btn small{display:block;font-family:var(--label);font-weight:700;font-size:15px;letter-spacing:.1em;text-transform:uppercase;margin-bottom:4px}
 .sort{font-family:var(--label);font-weight:700;font-size:18px;letter-spacing:.06em;text-transform:uppercase;background:none;border:2px solid var(--line);padding:0 14px;min-height:56px}
 
 /* Request rows */
@@ -150,8 +155,13 @@ ul.pinned .req .acts{padding-bottom:14px}
       </div>
       <p class="label state"><span id="state"></span><span class="conn" id="conn" role="status" hidden>Reconnecting</span></p>
       <div class="controls">
-        <button class="big-btn" id="showBtn" type="button">Start show</button>
+        <div class="start" id="startBtns" hidden>
+          <button class="big-btn" type="button" data-start="bob"><small>Start show</small>Bob only</button>
+          <button class="big-btn" type="button" data-start="sarah"><small>Start show</small>Bob + Sarah</button>
+        </div>
+        <button class="big-btn pink" id="showBtn" type="button" hidden>End show</button>
         <button class="sort" id="sortBtn" type="button"></button>
+        <button class="sort lineup" id="lineupBtn" type="button" hidden></button>
       </div>
     </div>
   </header>
@@ -200,11 +210,20 @@ const store = {
 };
 
 let sortBy = store.get(SORT_KEY) === "time" ? "time" : "amount";
-let show = null;          // { id, startedAt: Date, endedAt: Date|null }
+let show = null;          // { id, startedAt: Date, endedAt: Date|null, lineup: "bob"|"sarah" }
 let requests = [];        // non-refunded requests for the current show
 let openId = null;        // row showing Played / Skipped
 let stopMeta = null, stopShow = null, stopReqs = null, stopPub = null;
 let pub;                  // public/status as the server has it; undefined until known
+
+// Who's on stage. "bob" hides the songs marked "sarah" in songs.json from
+// the fan requests page. Shows saved before lineups existed count as "sarah",
+// which lists every song, as the page did then.
+const LINEUP_NAME = { bob: "Bob only", sarah: "Bob + Sarah" };
+const lineupOf = (d) => (d && d.lineup === "bob" ? "bob" : "sarah");
+// The stage list also shows payments from this long before Start show, so a
+// fan who tipped with a song before the band started still shows up.
+const EARLY_MS = 2 * 60 * 60 * 1000;
 
 const money = (cents) => "$" + (cents / 100).toFixed(cents % 100 ? 2 : 0);
 const clock = (d) => d ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
@@ -372,7 +391,7 @@ function watchCurrentShow() {
       // "estimate" fills in a just-written serverTimestamp with local time
       // until the server confirms it.
       const d = s.data({ serverTimestamps: "estimate" });
-      const next = { id, startedAt: d.startedAt?.toDate() ?? null, endedAt: d.endedAt?.toDate() ?? null };
+      const next = { id, startedAt: d.startedAt?.toDate() ?? null, endedAt: d.endedAt?.toDate() ?? null, lineup: lineupOf(d) };
       const changed = !show || ms(show.startedAt) !== ms(next.startedAt) || ms(show.endedAt) !== ms(next.endedAt);
       show = next;
       if (changed) watchRequests();
@@ -393,13 +412,14 @@ function watchPublicStatus() {
     syncPublicStatus();
   }, (err) => console.error("public/status", err));   // never sign out over this
 }
+const statusDoc = (live, showId, lineup) => ({ live, showId, lineup, at: serverTimestamp() });
 let pubWriting = false;
 function syncPublicStatus() {
   if (pub === undefined || pubWriting || !show || !show.startedAt || stale.has("show")) return;
   const live = !show.endedAt;
-  if (pub && pub.live === live && pub.showId === show.id) return;
+  if (pub && pub.live === live && pub.showId === show.id && lineupOf(pub) === show.lineup) return;
   pubWriting = true;
-  setDoc(doc(db, "public", "status"), { live, showId: show.id, at: serverTimestamp() })
+  setDoc(doc(db, "public", "status"), statusDoc(live, show.id, show.lineup))
     .catch((err) => console.error("public/status", err))
     .finally(() => { pubWriting = false; });
 }
@@ -408,7 +428,7 @@ function watchRequests() {
   if (stopReqs) stopReqs();
   stopReqs = null;
   if (!show || !show.startedAt) return;
-  const filters = [where("createdAt", ">=", show.startedAt)];
+  const filters = [where("createdAt", ">=", new Date(show.startedAt.getTime() - EARLY_MS))];
   if (show.endedAt) filters.push(where("createdAt", "<=", show.endedAt));
   // The first snapshot that comes from the server is what was already there
   // when the page loaded (or the show changed); only later additions flash.
@@ -429,30 +449,54 @@ function watchRequests() {
 }
 
 // ---------- actions ----------
-$("#showBtn").addEventListener("click", async () => {
-  const btn = $("#showBtn");
-  btn.disabled = true;
+// Runs one show write with the given buttons disabled meanwhile.
+async function save(buttons, write) {
+  buttons.forEach((b) => { b.disabled = true; });
   try {
-    if (show && !show.endedAt) {
-      if (!confirm("End the show? The list stays up until you start the next one.")) return;
-      const batch = writeBatch(db);
-      batch.update(doc(db, "shows", show.id), { endedAt: serverTimestamp() });
-      batch.set(doc(db, "public", "status"), { live: false, showId: show.id, at: serverTimestamp() });
-      await batch.commit();
-    } else {
-      const ref = doc(collection(db, "shows"));
-      const batch = writeBatch(db);
-      batch.set(ref, { startedAt: serverTimestamp(), endedAt: null });
-      batch.set(doc(db, "meta", "current"), { showId: ref.id });
-      batch.set(doc(db, "public", "status"), { live: true, showId: ref.id, at: serverTimestamp() });
-      await batch.commit();
-    }
+    await write();
   } catch (err) {
     console.error(err);
     toast("Couldn't save that. Check the connection and try again.");
   } finally {
-    btn.disabled = false;
+    buttons.forEach((b) => { b.disabled = false; });
   }
+}
+
+document.querySelectorAll("[data-start]").forEach((btn) => btn.addEventListener("click", () => {
+  if (show && !show.endedAt) return;
+  const lineup = lineupOf({ lineup: btn.dataset.start });
+  save([...document.querySelectorAll("[data-start]")], async () => {
+    const ref = doc(collection(db, "shows"));
+    const batch = writeBatch(db);
+    batch.set(ref, { startedAt: serverTimestamp(), endedAt: null, lineup });
+    batch.set(doc(db, "meta", "current"), { showId: ref.id });
+    batch.set(doc(db, "public", "status"), statusDoc(true, ref.id, lineup));
+    await batch.commit();
+  });
+}));
+
+$("#showBtn").addEventListener("click", () => {
+  if (!show || show.endedAt) return;
+  if (!confirm("End the show? The list stays up until you start the next one.")) return;
+  save([$("#showBtn")], async () => {
+    const batch = writeBatch(db);
+    batch.update(doc(db, "shows", show.id), { endedAt: serverTimestamp() });
+    batch.set(doc(db, "public", "status"), statusDoc(false, show.id, show.lineup));
+    await batch.commit();
+  });
+});
+
+$("#lineupBtn").addEventListener("click", () => {
+  if (!show || show.endedAt) return;
+  const lineup = show.lineup === "bob" ? "sarah" : "bob";
+  const note = lineup === "bob" ? " Sarah's songs drop off the fans' list." : " Sarah's songs come back on the fans' list.";
+  if (!confirm(`Switch to ${LINEUP_NAME[lineup]}?${note} Open phones update within a minute.`)) return;
+  save([$("#lineupBtn")], async () => {
+    const batch = writeBatch(db);
+    batch.update(doc(db, "shows", show.id), { lineup });
+    batch.set(doc(db, "public", "status"), statusDoc(true, show.id, lineup));
+    await batch.commit();
+  });
 });
 
 $("#sortBtn").addEventListener("click", () => {
@@ -497,6 +541,8 @@ function body(r) {
   meta.append(el("span", "time", clock(r.createdAt)));
   if (r.kind === "freebird") meta.append(el("span", "badge", "Free Bird"));
   if (r.kind === "tip" && r.song) meta.append(el("span", "badge tip", "Tip"));
+  // Only reaches here if a fan's page was out of date; skip it and refund.
+  if (r.sarah && show && show.lineup === "bob") meta.append(el("span", "badge", "Sarah song"));
   frag.append(meta);
   return frag;
 }
@@ -577,12 +623,18 @@ function render() {
   const state = $("#state");
   state.classList.toggle("live", !!running);
   state.textContent = !show ? "No show yet"
-    : running ? `Live since ${clock(show.startedAt)}`
-    : `Ended ${clock(show.endedAt)} · started ${clock(show.startedAt)}`;
+    : running ? `Live since ${clock(show.startedAt)} · ${LINEUP_NAME[show.lineup]}`
+    : `Ended ${clock(show.endedAt)} · started ${clock(show.startedAt)} · ${LINEUP_NAME[show.lineup]}`;
 
-  const btn = $("#showBtn");
-  btn.textContent = running ? "End show" : "Start show";
-  btn.classList.toggle("pink", !!running);
+  // No show running: the two Start buttons. Running: End show and the lineup switch.
+  $("#startBtns").hidden = !!running;
+  $("#showBtn").hidden = !running;
+  const lineupBtn = $("#lineupBtn");
+  lineupBtn.hidden = !running;
+  if (running) {
+    lineupBtn.textContent = `Lineup: ${LINEUP_NAME[show.lineup]} · Switch`;
+    lineupBtn.setAttribute("aria-label", `Lineup is ${LINEUP_NAME[show.lineup]}. Switch to ${LINEUP_NAME[show.lineup === "bob" ? "sarah" : "bob"]}`);
+  }
   $("#sortBtn").textContent = sortBy === "amount" ? "Sort: $ high" : "Sort: Oldest";
   $("#sortBtn").setAttribute("aria-label", sortBy === "amount" ? "Sorted by amount. Switch to time order" : "Sorted by time. Switch to amount order");
 

@@ -111,6 +111,8 @@ label.fld input:focus{border-color:var(--cyan)}
 .pay{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .pay button{font-family:var(--label);font-weight:700;font-size:15px;letter-spacing:.06em;text-transform:uppercase;padding:12px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
 .pay button[aria-pressed="true"]{border-color:var(--fg);background:var(--fg);color:var(--bg)}
+.note{color:var(--muted);margin:0}
+.note b{color:var(--fg);font-weight:600}
 .fine{font-size:12px;color:var(--muted);text-align:center;margin:0}
 .done{text-align:center;padding-block:10px 4px;display:flex;flex-direction:column;gap:10px;align-items:center}
 .done .big{font-family:var(--display);font-size:56px;line-height:.9;color:var(--cyan)}
@@ -186,19 +188,29 @@ const LINKS={...STRIPE.live,...STRIPE[STRIPE_MODE]};
 document.querySelectorAll("[data-pay=tip]").forEach(a=>a.href=LINKS.tip);
 document.getElementById("fbBtn").href=LINKS.freebird+"?client_reference_id=free-bird-20-seconds";
 const slug=s=>s.toLowerCase().replace(/&/g,"and").replace(/['’.!?,()]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
-const payUrl=(v,i)=>LINKS[v]+"?client_reference_id="+(slug(SONGS[i][0])+"_"+slug(SONGS[i][1])).slice(0,200);
+const songRef=i=>(slug(SONGS[i][0])+"_"+slug(SONGS[i][1])).slice(0,200);
+const payUrl=(v,i)=>LINKS[v]+"?client_reference_id="+songRef(i);
 const TIERS=[{v:5,n:"Request",d:"Goes on the list for tonight",c:"p5"},{v:10,n:"Play soon",d:"Moves up, within the next set",c:"p10"},{v:20,n:"Play next",d:"Front of the line",c:"p20"}];
 const $=s=>document.querySelector(s);
 let sortBy="title",lastFocus=null;
 const key=s=>s.replace(/^the\s+/i,"").toLowerCase();
 const esc=s=>s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
+// Songs marked "sarah" in songs.json need Sarah on stage, so they're left
+// off the list while a Bob-only show is on.
+const isSarah=i=>SONGS[i][2]==="sarah";
+const bobOnly=()=>STATUS.known&&STATUS.live&&STATUS.lineup==="bob";
+const inSet=i=>!(bobOnly()&&isSarah(i));
+const match=(s,q)=>!q||s[0].toLowerCase().includes(q)||s[1].toLowerCase().includes(q);
 function render(){
   const q=$("#q").value.trim().toLowerCase();
-  let rows=SONGS.map((s,i)=>({t:s[0],a:s[1],i})).filter(r=>!q||r.t.toLowerCase().includes(q)||r.a.toLowerCase().includes(q));
+  const total=SONGS.filter((s,i)=>inSet(i)).length;
+  let rows=SONGS.map((s,i)=>({t:s[0],a:s[1],i})).filter(r=>inSet(r.i)&&match(SONGS[r.i],q));
   rows.sort((x,y)=>sortBy==="artist"?key(x.a).localeCompare(key(y.a))||x.t.localeCompare(y.t):x.t.localeCompare(y.t));
   $("#list").innerHTML=rows.map(r=>`<li><button class="song" type="button" data-i="${r.i}"><span class="txt"><span class="ti">${esc(r.t)}</span><span class="ar">${esc(r.a)}</span></span><span class="from">$5+</span></button></li>`).join("");
-  $("#cnt").textContent=rows.length===SONGS.length?`${SONGS.length} songs`:`${rows.length} of ${SONGS.length} songs`;
+  $("#cnt").textContent=rows.length===total?`${total} songs`:`${rows.length} of ${total} songs`;
+  const offTonight=!rows.length&&q&&SONGS.some((s,i)=>!inSet(i)&&match(s,q));
+  $("#empty").textContent=offTonight?"Not in tonight’s set. Ask the band between songs.":"No match. Try an artist name, or ask the band between songs.";
   $("#empty").hidden=rows.length>0;
 }
 
@@ -226,7 +238,40 @@ function songSheet(i){
   }));
 }
 
-$("#list").addEventListener("click",e=>{const b=e.target.closest(".song");b&&songSheet(+b.dataset.i)});
+// No show running: no requests through the app, but the tip link still
+// works. With a song, its id rides along so the band sees which song.
+function closedSheet(i){
+  const head=i==null?`<h3 id="shTitle">Requests are closed right now</h3>`
+    :`<h3 id="shTitle">${esc(SONGS[i][0])}</h3><div class="ar">${esc(SONGS[i][1])}</div>`;
+  const href=LINKS.tip+(i==null?"":"?client_reference_id="+songRef(i));
+  open(`<div class="sh-head"><div>${head}</div><button class="x" type="button" aria-label="Close" data-close>×</button></div>
+  <div class="note">${i==null?"":"<b>Requests are closed right now.</b> "}We’re not taking requests through the app at the moment. You can still tip the band${i==null?"":" and your song will be sent along with it"}.</div>
+  <a class="btn cyan" id="go" target="_blank" rel="noopener" href="${href}">Tip the band</a>
+  <p class="fine">Secure checkout with Apple Pay or card, powered by Stripe. Any amount.</p>`);
+}
+function offSheet(i){
+  open(`<div class="sh-head"><div><h3 id="shTitle">${esc(SONGS[i][0])}</h3><div class="ar">${esc(SONGS[i][1])}</div></div><button class="x" type="button" aria-label="Close" data-close>×</button></div>
+  <div class="note">Sarah’s not with us tonight, so this one’s off the list. Pick another song, or ask the band between songs.</div>
+  <button class="btn cyan" type="button" data-close>Back to the list</button>`);
+}
+
+// Checks the show status again before opening a song, so a page left open
+// since the show ended or the lineup changed still gets the right sheet.
+let picking=false;
+$("#list").addEventListener("click",async e=>{
+  const b=e.target.closest(".song");if(!b||picking)return;
+  const i=+b.dataset.i;
+  picking=true;
+  try{await checkLive()}finally{picking=false}
+  if(STATUS.known&&!STATUS.live)closedSheet(i);
+  else if(!inSet(i))offSheet(i);
+  else songSheet(i);
+});
+// Free Bird opens Stripe in a new tab straight from the tap, which a check
+// first would block, so it goes by the last status read (at most a minute old).
+$("#fbBtn").addEventListener("click",e=>{
+  if(STATUS.known&&!STATUS.live){e.preventDefault();closedSheet(null)}
+});
 $("#scrim").addEventListener("click",close);
 $("#sheet").addEventListener("click",e=>{
   if(e.target.closest("[data-close]"))return close();
@@ -241,19 +286,30 @@ document.querySelectorAll(".seg button").forEach(b=>b.addEventListener("click",(
 // starts or ends; this reads it through Firestore's REST API (no SDK needed)
 // and checks again every minute while the page is open. If it can't be
 // read, the notice stays hidden rather than guess.
+// Also reads the lineup ("bob" or "sarah"; missing means "sarah", every
+// song). If it can't be read, the last status read stands; if none has
+// been read yet, requests stay open as before.
 const STATUS_URL="https://firestore.googleapis.com/v1/projects/thrash-party-app/databases/(default)/documents/public/status";
+let STATUS={known:false,live:false,lineup:"sarah"};
 async function checkLive(){
   const box=document.getElementById("live");
-  let live;
+  let next;
   try{
-    const r=await fetch(STATUS_URL,{cache:"no-store"});
-    if(r.status===404)live=false;
-    else if(r.ok)live=(await r.json()).fields?.live?.booleanValue===true;
+    const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),3000);
+    const r=await fetch(STATUS_URL,{cache:"no-store",signal:ctl.signal}).finally(()=>clearTimeout(t));
+    if(r.status===404)next={known:true,live:false,lineup:"sarah"};
+    else if(r.ok){
+      const f=(await r.json()).fields||{};
+      next={known:true,live:f.live?.booleanValue===true,lineup:f.lineup?.stringValue==="bob"?"bob":"sarah"};
+    }
     else throw new Error(r.status);
-  }catch{box.hidden=true;return}
-  box.classList.toggle("off",!live);
-  document.getElementById("liveText").textContent=live?"Taking requests now":"Requests open when the show starts";
+  }catch{if(!STATUS.known)box.hidden=true;return}
+  const changed=next.live!==STATUS.live||next.lineup!==STATUS.lineup||!STATUS.known;
+  STATUS=next;
+  box.classList.toggle("off",!next.live);
+  document.getElementById("liveText").textContent=next.live?"Taking requests now":"Requests open when the show starts";
   box.hidden=false;
+  if(changed&&SONGS.length)render();
 }
 checkLive();
 setInterval(()=>{if(document.visibilityState==="visible")checkLive()},60000);
